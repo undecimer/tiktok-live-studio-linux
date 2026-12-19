@@ -7,6 +7,7 @@
 #   tiktok-live-studio winecfg         abre winecfg del prefijo
 #   tiktok-live-studio winetricks ...  ejecuta winetricks en el prefijo
 #   tiktok-live-studio reset           borra el prefijo (se pierde la sesión)
+#   tiktok-live-studio status          muestra estado del prefijo, KSM, cámaras y audio
 #   tiktok-live-studio cambiar-captura vuelve a preguntar qué mostrar en una
 #                                      "Display capture"
 #   tiktok-live-studio nueva-captura   crea otra captura y da la dirección para
@@ -19,12 +20,28 @@
 #
 # Variables: TTLS_PREFIX (ruta del prefijo), PROTONPATH (por defecto GE-Proton11-11,
 #            que se descarga si falta; con otro valor no hay captura de pantalla),
+#            TTLS_KSM (0 desactiva KSM PR_SET_MEMORY_MERGE),
 #            TTLS_MMDEVAPI, TTLS_WINEX11, TTLS_CAPTURE_HELPER (archivos parcheados).
 set -euo pipefail
+export PATH="$HOME/.local/bin:$PATH"
 
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/tiktok-live-studio"
+USER_LIB_DIR="$HOME/.local/lib/tiktok-live-studio"
 export WINEPREFIX="${TTLS_PREFIX:-$DATA_DIR/prefix}"
 export GAMEID="${GAMEID:-umu-default}"
+
+resolve_asset() {
+    local override=$1 rel=$2
+    if [[ -n "$override" ]]; then
+        printf '%s\n' "$override"
+        return 0
+    fi
+    for candidate in "$DATA_DIR/$rel" "$USER_LIB_DIR/$rel" "/usr/share/tiktok-live-studio/$rel" "/usr/lib/tiktok-live-studio/$rel"; do
+        [[ -e "$candidate" ]] && { printf '%s\n' "$candidate"; return 0; }
+    done
+    printf '%s\n' "/usr/share/tiktok-live-studio/$rel"
+}
+
 # sscronet.dll importa SetPerTcp6ConnectionEStats, que Wine añadió en 10.15;
 # UMU-Proton 10.0 no la tiene y la app aborta al iniciar. La versión queda fija
 # porque mmdevapi.dll está compilada contra el Wine de esta release. umu solo
@@ -34,13 +51,15 @@ PROTON_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/Steam/compatibilitytools.d/$PRO
 PROTON_URL="https://github.com/GloriousEggroll/proton-ge-custom/releases/download/$PROTON_RELEASE/$PROTON_RELEASE-x86_64"
 # mmdevapi de GE-Proton11-11 con IDeviceTopology/IConnector/IPart implementados:
 # sin ellos MediaSDK descarta todos los dispositivos de audio ("No audio found").
-MMDEVAPI_DLL="${TTLS_MMDEVAPI:-/usr/share/tiktok-live-studio/mmdevapi.dll}"
+MMDEVAPI_DLL="$(resolve_asset "${TTLS_MMDEVAPI:-}" "mmdevapi.dll")"
 # winex11.so de GE-Proton11-11 que, en Wayland, toma la imagen del escritorio
 # de tiktok-live-studio-capture (portal ScreenCast + PipeWire) en vez de la
 # ventana raíz de X, que sale negra. Va en una copia de GE-Proton con enlaces duros.
-WINEX11_SO="${TTLS_WINEX11:-/usr/share/tiktok-live-studio/winex11.so}"
-CAPTURE_HELPER="${TTLS_CAPTURE_HELPER:-/usr/lib/tiktok-live-studio/tiktok-live-studio-capture}"
-PICKER="${TTLS_PICKER:-/usr/lib/tiktok-live-studio/tiktok-live-studio-picker}"
+WINEX11_SO="$(resolve_asset "${TTLS_WINEX11:-}" "winex11.so")"
+CAPTURE_HELPER="$(resolve_asset "${TTLS_CAPTURE_HELPER:-}" "tiktok-live-studio-capture")"
+PICKER="$(resolve_asset "${TTLS_PICKER:-}" "tiktok-live-studio-picker")"
+KSM_EXEC="$(resolve_asset "${TTLS_KSM_EXEC:-}" "ksm-exec")"
+ICON_EXTRACTOR="$(resolve_asset "${TTLS_ICON_EXTRACTOR:-}" "extract-exe-icon.py")"
 XDPH_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/hypr/xdph.conf"
 # El selector que había antes: tiktok-live-studio-picker lo abre cuando hay que preguntar.
 PICKER_FALLBACK="${XDG_CONFIG_HOME:-$HOME/.config}/tiktok-live-studio/picker-fallback"
@@ -61,7 +80,7 @@ die() {
 find_app() {
     [[ -d "$WINEPREFIX/drive_c" ]] || return 1
     local exe
-    for name in "TikTok LIVE Studio Launcher.exe" "TikTok LIVE Studio.exe"; do
+    for name in "TikTok LIVE Studio.exe" "TikTok LIVE Studio Launcher.exe"; do
         exe=$(find "$WINEPREFIX/drive_c" -iname "$name" -print -quit 2>/dev/null)
         [[ -n "$exe" ]] && { printf '%s\n' "$exe"; return 0; }
     done
@@ -214,7 +233,8 @@ update_app() {
     local config latest current installer
 
     app_running && return 0
-    config=$(dirname "$(find_app)")/launcher_config.json
+    config=$(find "$WINEPREFIX/drive_c" -iname "launcher_config.json" -print -quit 2>/dev/null)
+    [[ -n "$config" ]] || return 0
     current=$(jq -r '.cur_path // empty' "$config" 2>/dev/null) || return 0
     latest=$(curl -fsS --max-time 15 "$SETTINGS_URL" |
         jq -r '.data.settings.live_studio_downloader_windows.version // empty') || return 0
@@ -369,7 +389,23 @@ disable_detection() {
     echo "Listo: el portal vuelve a usar el selector de antes." >&2
 }
 
+disable_metasecml() {
+    # metasecml.dll triggers login/QR failures and "Files may have been lost" crashes under Wine/Proton.
+    find "$WINEPREFIX/drive_c" -iname "metasecml.dll" -exec mv -f {} {}.disabled \; 2>/dev/null || true
+}
+
+install_official_icon() {
+    local exe=$1 icon_dst="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/256x256/apps/tiktok-live-studio.png"
+    [[ -f "$icon_dst" ]] && return 0
+    [[ -f "$ICON_EXTRACTOR" && -f "$exe" ]] || return 0
+    if python3 "$ICON_EXTRACTOR" "$exe" "$icon_dst" 2>/dev/null; then
+        command -v gtk-update-icon-cache >/dev/null && \
+            gtk-update-icon-cache -f -t "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor" >/dev/null 2>&1 || true
+    fi
+}
+
 install_mmdevapi() {
+    disable_metasecml
     local dst="$WINEPREFIX/drive_c/windows/system32/mmdevapi.dll"
 
     [[ -f "$MMDEVAPI_DLL" ]] || { echo "aviso: no existe $MMDEVAPI_DLL; el audio no funcionará" >&2; return 0; }
@@ -403,23 +439,63 @@ keep_window_visible() {
     done
 }
 
+show_status() {
+    local exe config current ksm_run ksm_pages ksm_mib v4l_count obs_pipe
+    echo "TikTok LIVE Studio on Linux — Diagnostics"
+    echo "------------------------------------------------------------"
+    echo "  Prefix:       $WINEPREFIX"
+    if exe=$(find_app 2>/dev/null); then
+        config=$(find "$WINEPREFIX/drive_c" -iname "launcher_config.json" -print -quit 2>/dev/null || true)
+        current=$(jq -r '.cur_path // empty' "$config" 2>/dev/null || true)
+        echo "  Executable:   $exe${current:+ (v$current)}"
+        if find "$WINEPREFIX/drive_c" -iname "metasecml.dll" -print -quit 2>/dev/null | grep -q .; then
+            echo "  metasecml:    WARN (active — will be disabled on next launch)"
+        else
+            echo "  metasecml:    OK (disabled)"
+        fi
+    else
+        echo "  Executable:   not installed yet (run 'tiktok-live-studio' to install)"
+    fi
+    echo "  mmdevapi.dll: $([[ -f "$MMDEVAPI_DLL" ]] && echo "OK ($MMDEVAPI_DLL)" || echo "MISSING ($MMDEVAPI_DLL)")"
+    echo "  winex11.so:   $([[ -f "$WINEX11_SO" ]] && echo "OK ($WINEX11_SO)" || echo "MISSING ($WINEX11_SO)")"
+    echo "  ksm-exec:     $([[ -x "$KSM_EXEC" ]] && echo "OK ($KSM_EXEC)" || echo "not installed")"
+    if [[ -r /sys/kernel/mm/ksm/run ]]; then
+        ksm_run=$(< /sys/kernel/mm/ksm/run)
+        ksm_pages=$(< /sys/kernel/mm/ksm/pages_sharing)
+        ksm_mib=$(( ksm_pages * 4 / 1024 ))
+        echo "  Kernel KSM:   $([[ "$ksm_run" == "1" ]] && echo "ACTIVE (${ksm_mib} MiB currently deduplicated)" || echo "inactive (/sys/kernel/mm/ksm/run=$ksm_run)")"
+    else
+        echo "  Kernel KSM:   unavailable"
+    fi
+    v4l_count=$(find /dev -maxdepth 1 -regextype posix-extended -regex '/dev/video[0-9]' 2>/dev/null | wc -l)
+    echo "  Cameras <10:  $v4l_count single-digit /dev/video[0-9] node(s) visible to Wine qcap.so"
+    obs_pipe="${XDG_CONFIG_HOME:-$HOME/.config}/pipewire/pipewire.conf.d/99-obs-tiktok-cable.conf"
+    echo "  OBS Audio:    $([[ -f "$obs_pipe" ]] && echo "configured ($obs_pipe)" || echo "not configured")"
+}
+
 run_app() {
     local exe
+    local -a runner=(umu-run)
+    if [[ "${TTLS_KSM:-1}" != "0" && -x "$KSM_EXEC" ]]; then
+        runner=("$KSM_EXEC" umu-run)
+    fi
     if find_app >/dev/null; then update_app; else install_app "${1:-}"; fi
     exe=$(find_app)
     install_mmdevapi
+    install_official_icon "$exe"
     export WINEDLLOVERRIDES="mmdevapi=n,b${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
     start_capture_helper
     keep_window_visible &
     cd "$(dirname "$exe")"
-    [[ -n "${CAPTURE_PID:-}" ]] || exec umu-run "$exe"
+    [[ -n "${CAPTURE_PID:-}" ]] || exec "${runner[@]}" "$exe"
     # Puede haber salido ya, si otra ventana de la app tiene el ayudante.
     trap 'kill "$CAPTURE_PID" 2>/dev/null || true' EXIT
-    umu-run "$exe"
+    "${runner[@]}" "$exe"
 }
 
 case "${1:-}" in
-    install) shift; ensure_proton; install_app "${1:-}" ;;
+    install) shift; ensure_proton; install_app "${1:-}"; disable_metasecml; install_official_icon "$(find_app)" ;;
+    status) show_status ;;
     winecfg) ensure_proton; exec umu-run winecfg ;;
     winetricks) shift; ensure_proton; exec umu-run winetricks "$@" ;;
     reset)
